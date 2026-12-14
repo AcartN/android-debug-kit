@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.0.0'
+$KitVersion = '1.1.0'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -308,23 +308,24 @@ function Get-RemoteStamp([string]$Url) {
     return $stamp.Trim()
 }
 
-# Returns the app to install (path, and package name when known), or $null when there is none.
-# A file dropped in the kit folder may be any app: the configured package name does not apply to it.
+# An app to install: its file, the package name used to see whether it is already installed, and whether
+# that package may be uninstalled when Android refuses the update (only for an app downloaded from the team's link)
+function New-App([string]$Path, [string]$Package, [bool]$Configured) {
+    return [pscustomobject]@{ path = $Path; package = $Package; configured = $Configured }
+}
+
+# Returns the app to install, or $null when there is none (the tester can then drag one in)
 function Get-App($Config) {
-    $dropped = Get-ChildItem -LiteralPath $KitDir -File -Filter '*.apk' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($dropped) {
-        Write-Host " - App: $($dropped.Name), found in the kit folder"
-        return [pscustomobject]@{ path = $dropped.FullName; package = '' }
-    }
     if (-not $Config.apk) {
         return $null
     }
     if ($Config.apk -notmatch '^https?://') {
         if (-not (Test-Path -LiteralPath $Config.apk)) {
-            Stop-WithError "app file not found: $($Config.apk)"
+            Write-Host " - The app file used last time is gone: $($Config.apk)"
+            return $null
         }
         Write-Host " - App: $($Config.apk)"
-        return [pscustomobject]@{ path = $Config.apk; package = $Config.package }
+        return New-App $Config.apk $Config.package $false
     }
     $apk = Join-Path $AppDir 'app.apk'
     $stampFile = Join-Path $AppDir 'app.source'
@@ -334,7 +335,7 @@ function Get-App($Config) {
     if ($stamp -and (Test-Path -LiteralPath $apk) -and (Test-Path -LiteralPath $stampFile)) {
         if ((Get-Content -LiteralPath $stampFile -Raw).Trim() -eq $source) {
             Write-Host ' - App: already downloaded'
-            return [pscustomobject]@{ path = $apk; package = $Config.package }
+            return New-App $apk $Config.package $true
         }
     }
     Write-Host ' - App: downloading...'
@@ -343,17 +344,34 @@ function Get-App($Config) {
         $sameLink = (Test-Path -LiteralPath $stampFile) -and (Get-Content -LiteralPath $stampFile -Raw).Trim().StartsWith("$($Config.apk)|")
         if ($sameLink -and (Test-Path -LiteralPath $apk)) {
             Write-Host ' - App: the download failed, using the copy downloaded before from the same link.'
-            return [pscustomobject]@{ path = $apk; package = $Config.package }
+            return New-App $apk $Config.package $true
         }
-        Stop-WithError 'the app could not be downloaded, see the message above. A 404 error means the link is no longer valid: ask the team for a new one.'
+        Write-Host ' - The app could not be downloaded, see the message above. A 404 error means the link'
+        Write-Host '   is no longer valid. Ask the team for the app file, and drag it in below.'
+        return $null
     }
     if (-not (Test-ApkFile "$apk.part")) {
         Remove-Item -LiteralPath "$apk.part"
-        Stop-WithError 'the app link did not give an app file (a login page?). The link must download the file directly: ask the team for another one.'
+        Write-Host ' - The app link did not give an app file (a login page?). Ask the team for the app'
+        Write-Host '   file, and drag it in below.'
+        return $null
     }
     Move-Item -LiteralPath "$apk.part" -Destination $apk -Force
     Set-Content -LiteralPath $stampFile -Value $source -Encoding UTF8
-    return [pscustomobject]@{ path = $apk; package = $Config.package }
+    return New-App $apk $Config.package $true
+}
+
+# A path given by dragging a file into the terminal: quoted when it has spaces, sometimes with a leading "& "
+function Read-AppPath([string]$Text) {
+    $path = $Text.Trim()
+    if ($path.StartsWith('& ')) {
+        $path = $path.Substring(2).Trim()
+    }
+    return $path.Trim('"').Trim("'")
+}
+
+function Save-Config($Config) {
+    $Config | ConvertTo-Json | Set-Content -LiteralPath $ConfigFile -Encoding UTF8
 }
 
 # An app file is a zip file: it starts with "PK"
@@ -377,12 +395,15 @@ function Get-InstalledHash([string]$Package) {
     return ("$hash" -split '\s+')[0].ToLower()
 }
 
-function Install-App([string]$Apk, [string]$Package) {
+function Install-App([string]$Apk, [string]$Package, [bool]$Configured) {
     Write-Host ' - Installing the app...'
     $output = (Invoke-Adb install -r -d -t $Apk) -join "`n"
     if ($output -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE') {
-        # The package to replace is the one named by the failure, else the configured one
-        $conflict = $Package
+        # The package to replace is the one named by the failure, else the configured one for the configured app
+        $conflict = ''
+        if ($Configured) {
+            $conflict = $Package
+        }
         if ($output -match '(?:Existing package|Package) ([A-Za-z0-9_.]+) signatures do not match') {
             $conflict = $Matches[1]
         }
@@ -397,6 +418,8 @@ function Install-App([string]$Apk, [string]$Package) {
         Write-Host ''
         Write-Host ' Common causes: not enough storage on the phone, "Install via USB"'
         Write-Host ' disabled (Xiaomi), or the install prompt not accepted on the phone.'
+        Write-Host ' "Downgrade detected": the phone has a newer version of the app. Uninstall'
+        Write-Host ' it on the phone (its data is erased), then run the kit again.'
         Stop-WithError 'the app could not be installed.'
     }
     Write-Host ' - Installed. Open the app on the phone and set it up if needed.'
@@ -498,6 +521,31 @@ Write-Host " - Phone connected: $model, Android $android"
 
 Write-Step 'Step 3/4: app to test'
 $app = Get-App $Config
+Write-Host ''
+if ($app) {
+    Write-Host ' Press Enter to use this app, or drag another .apk file into this window,'
+    Write-Host ' then press Enter.'
+} else {
+    Write-Host ' To install an app, drag its .apk file into this window, then press Enter.'
+    Write-Host ' Press Enter alone to keep the app already on the phone.'
+}
+while ($true) {
+    $given = Read-AppPath (Read-Host 'App file')
+    if (-not $given) {
+        break
+    }
+    if ((Test-Path -LiteralPath $given -PathType Leaf) -and $given -like '*.apk') {
+        $given = (Resolve-Path -LiteralPath $given).ProviderPath
+    }
+    if ([IO.Path]::IsPathRooted($given) -and (Test-Path -LiteralPath $given -PathType Leaf) -and $given -like '*.apk' -and (Test-ApkFile $given)) {
+        $app = New-App $given $Config.package $false
+        $Config.apk = $given
+        Save-Config $Config
+        Write-Host " - App: $given"
+        break
+    }
+    Write-Host " - Not an app file (.apk): $given. Try again, or press Enter alone."
+}
 if (-not $app) {
     Write-Host ' - No app to install: the app already on the phone is used.'
 } else {
@@ -520,7 +568,7 @@ if (-not $app) {
             [void](Read-Host 'Press Enter to close this window')
             Exit-Kit 0
         }
-        Install-App $app.path $app.package
+        Install-App $app.path $app.package $app.configured
         Write-Host ''
         [void](Read-Host 'When the app is ready on the phone, press Enter to go on (step 4)')
     }

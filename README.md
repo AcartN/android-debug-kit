@@ -27,7 +27,9 @@ On the computer, open PowerShell (right-click the Start button > "Terminal" on W
 1. **Debug environment**: installs scrcpy (and adb, which comes with it) with winget on the first
    run. If winget is missing or blocked, a portable copy is downloaded instead.
 2. **Phone connection**: plug the phone in with USB, tap "Allow" on the phone if asked.
-3. **App to test**: installs the app given by the team, if any and if not installed yet.
+3. **App to test**: the kit waits here. Press Enter to use the app given by the team, or drag an
+   `.apk` file into the terminal window (this pastes its path), then press Enter. The app is
+   installed if it is not on the phone yet. Press Enter alone to keep the app already on the phone.
 4. **Recording**: a window shows the phone screen. Reproduce the bug, then come back to the
    terminal and press Enter.
 
@@ -63,12 +65,18 @@ With options:
 | `-Token` | the tester's token on that server |
 
 Options are saved in `AndroidDebugKit\config.json`: later runs keep them. To change the app, run
-the command again with the new `-Apk`. A tester can also drop any `.apk` file in the
-`AndroidDebugKit` folder: it is used instead of the configured one.
+the command again with the new `-Apk`, or let the tester drag the new `.apk` file into the terminal
+at step 3: the kit remembers it for the next runs, instead of the link given before. If the link
+fails (expired, needs a login), the kit says so at step 3 and the tester can drag a file instead.
+
+An app downloaded from your link may replace an installed version that Android refuses to update
+(the app is uninstalled first, after the tester's confirmation). An app file (not a link), for example one dragged by the tester,
+only replaces the app Android names as conflicting; a downgrade then has to be uninstalled by hand.
 
 The link given to `-Apk` must download the file directly (for example a Nextcloud public share link
-with `/download` at the end). Links that need a login, like Slack files, do not work: send the file
-itself and ask the tester to put it in the `AndroidDebugKit` folder.
+with `/download` at the end). Links that need a login, like Slack files or a private cloud, do not work:
+send the file itself, and the tester drags it into the terminal at step 3. Give `-Package` anyway,
+so that the kit knows when that app is already installed.
 
 ### Why a command and not a downloaded script
 
