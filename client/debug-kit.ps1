@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.2.1'
+$KitVersion = '1.2.2'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -127,6 +127,7 @@ function Install-ScrcpyWithWinget {
         return
     }
     if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        Write-Host ' - scrcpy: winget is not available on this computer, using a portable copy instead.'
         return
     }
     $action = 'install'
@@ -486,6 +487,10 @@ if (Test-Path -LiteralPath $sdkAdb) {
     $script:Adb = Join-Path (Split-Path -Parent $scrcpy) 'adb.exe'
     $script:OwnAdb = $true
     Write-Host ' - adb: bundled with scrcpy'
+    Write-Host ''
+    Write-Host ' Windows may ask whether adb can use the network (Windows Security,'
+    Write-Host ' firewall). The kit does not need it: click Cancel.'
+    Write-Host ''
 }
 # scrcpy uses the same adb, so that two adb versions never fight over the phone
 $env:ADB = $script:Adb

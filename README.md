@@ -26,6 +26,8 @@ On the computer, open PowerShell (right-click the Start button > "Terminal" on W
 
 1. **Debug environment**: installs scrcpy (and adb, which comes with it) with winget on the first
    run. If winget is missing or blocked, a portable copy is downloaded instead.
+   The first time adb starts, Windows may ask whether it can use the network (firewall): the kit
+   does not need it, click Cancel.
 2. **Phone connection**: plug the phone in with USB, tap "Allow" on the phone if asked.
 3. **App to test**: the kit waits here. Press Enter to use the app given by the team, or drag an
    `.apk` file into the terminal window (this pastes its path), then press Enter. The app is
