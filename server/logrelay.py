@@ -41,6 +41,7 @@ import sys
 import queue
 import threading
 import time
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -406,15 +407,21 @@ class Handler(BaseHTTPRequestHandler):
             if not tolerate_errors:
                 raise
 
-    def send_apk(self):
+    def send_apk(self, head: bool = False):
         if not APK.is_file():
             return self.send_error(404)
+        stat = APK.stat()
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.android.package-archive")
         self.send_header("Content-Disposition", 'attachment; filename="app.apk"')
-        self.send_header("Content-Length", str(APK.stat().st_size))
+        self.send_header("Content-Length", str(stat.st_size))
+        # Lets the client tell whether the app changed without downloading it again
+        self.send_header("Last-Modified", formatdate(stat.st_mtime, usegmt=True))
+        self.send_header("ETag", '"%x-%x"' % (stat.st_size, stat.st_mtime_ns))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
+        if head:
+            return
         with APK.open("rb") as source:
             while chunk := source.read(1024 * 1024):
                 self.wfile.write(chunk)
@@ -475,6 +482,14 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
+
+    def do_HEAD(self):
+        download_apk = DOWNLOAD_APK.match(self.path)
+        if download_apk and name_of(download_apk.group(1)) is not None:
+            return self.send_apk(head=True)
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         download_apk = DOWNLOAD_APK.match(self.path)
