@@ -1,0 +1,612 @@
+#Requires -Version 5.1
+# Android debug kit: records the screen and the logs of an Android phone while a bug is reproduced.
+# https://github.com/AcartN/android-debug-kit
+param(
+    [switch]$NoUpdate
+)
+
+$KitVersion = '1.0.0'
+$Repo = 'AcartN/android-debug-kit'
+$PortableScrcpyVersion = '3.1'
+$PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
+# A debug video, not a demo: small, no sound
+$ScrcpyOptions = '--no-audio --video-bit-rate=1M --max-size=1024 --max-fps=15 --window-title=PhoneScreen'
+$SessionFiles = @('screen.mkv', 'logcat-before.txt', 'logcat-local.txt', 'scrcpy.log')
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$Host.UI.RawUI.WindowTitle = 'Android debug kit'
+
+$KitDir = Split-Path -Parent $PSCommandPath
+$SessionsDir = Join-Path $KitDir 'sessions'
+$ToolsDir = Join-Path $KitDir 'tools'
+$AppDir = Join-Path $KitDir 'app'
+$ConfigFile = Join-Path $KitDir 'config.json'
+$Curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+$script:Adb = $null
+$script:OwnAdb = $false
+
+function Write-Step([string]$Title) {
+    Write-Host ''
+    Write-Host '============================================================'
+    Write-Host " $Title"
+    Write-Host '============================================================'
+}
+
+function Exit-Kit([int]$Code) {
+    if ($script:OwnAdb -and $script:Adb) {
+        & $script:Adb kill-server 2>&1 | Out-Null
+    }
+    exit $Code
+}
+
+function Stop-WithError([string]$Message) {
+    Write-Host ''
+    Write-Host " [ERROR] $Message" -ForegroundColor Red
+    Write-Host ''
+    Write-Host ' A step failed. Take a screenshot of this window and send it to the team.'
+    [void](Read-Host 'Press Enter to close this window')
+    Exit-Kit 1
+}
+
+function Invoke-Download([string]$Url, [string]$Destination) {
+    & $Curl --ssl-no-revoke -fL --progress-bar -o $Destination $Url
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
+}
+
+# ---------- Update ----------
+
+function Update-Kit {
+    $latest = "$PSCommandPath.new"
+    & $Curl --ssl-no-revoke -fsSL -o $latest "https://github.com/$Repo/releases/latest/download/debug-kit.ps1"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $latest)) {
+        Remove-Item -LiteralPath $latest -ErrorAction SilentlyContinue
+        Write-Host ' - Could not check for a new version, going on with this one.'
+        return
+    }
+    $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseFile($latest, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors.Count -gt 0 -or (Get-Sha256 $latest) -eq (Get-Sha256 $PSCommandPath)) {
+        Remove-Item -LiteralPath $latest
+        return
+    }
+    Move-Item -LiteralPath $latest -Destination $PSCommandPath -Force
+    Write-Host ' - A new version was downloaded, restarting...'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -NoUpdate
+    exit $LASTEXITCODE
+}
+
+# ---------- scrcpy and adb ----------
+
+function Get-ScrcpyMajor([string]$Exe) {
+    $output = (& $Exe --version 2>&1 | Out-String)
+    if ($output -match 'scrcpy (\d+)\.') {
+        return [int]$Matches[1]
+    }
+    return 0
+}
+
+# A real scrcpy install has adb and scrcpy-server next to scrcpy.exe; shims and links have neither
+function Find-InstalledScrcpy {
+    $candidates = @()
+    $roots = @(
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'),
+        (Join-Path $env:ProgramFiles 'WinGet\Packages')
+    )
+    foreach ($root in $roots) {
+        if (Test-Path -LiteralPath $root) {
+            foreach ($package in Get-ChildItem -LiteralPath $root -Directory -Filter 'Genymobile.scrcpy_*') {
+                $candidates += Get-ChildItem -LiteralPath $package.FullName -Recurse -File -Filter 'scrcpy.exe' | ForEach-Object { $_.FullName }
+            }
+        }
+    }
+    $candidates += Get-Command scrcpy.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }
+    $script:ScrcpyTooOld = $false
+    foreach ($exe in $candidates) {
+        $dir = Split-Path -Parent $exe
+        if (-not (Test-Path -LiteralPath (Join-Path $dir 'adb.exe')) -or -not (Test-Path -LiteralPath (Join-Path $dir 'scrcpy-server'))) {
+            continue
+        }
+        if ((Get-ScrcpyMajor $exe) -ge 2) {
+            return $exe
+        }
+        $script:ScrcpyTooOld = $true
+    }
+    return $null
+}
+
+function Install-ScrcpyWithWinget {
+    $marker = Join-Path $ToolsDir 'winget-failed'
+    if ((Test-Path -LiteralPath $marker) -and (Get-Item -LiteralPath $marker).LastWriteTime -gt (Get-Date).AddDays(-1)) {
+        return
+    }
+    if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $action = 'install'
+    if ($script:ScrcpyTooOld) {
+        $action = 'upgrade'
+    }
+    Write-Host " - scrcpy: $action with winget..."
+    & winget.exe $action -e --id Genymobile.scrcpy --source winget --accept-source-agreements --accept-package-agreements
+    if (-not (Find-InstalledScrcpy)) {
+        Set-Content -LiteralPath $marker -Value 'winget failed'
+        Write-Host ' - scrcpy: winget could not install it, using a portable copy instead.'
+    }
+}
+
+function Get-PortableScrcpy {
+    $folder = Join-Path $ToolsDir "scrcpy-win64-v$PortableScrcpyVersion"
+    $exe = Join-Path $folder 'scrcpy.exe'
+    if (Test-Path -LiteralPath (Join-Path $folder '.ready')) {
+        return $exe
+    }
+    Write-Host ' - scrcpy: downloading a portable copy...'
+    if (Test-Path -LiteralPath $folder) {
+        Remove-Item -LiteralPath $folder -Recurse -Force
+    }
+    $zip = Join-Path $ToolsDir 'scrcpy.zip'
+    $url = "https://github.com/Genymobile/scrcpy/releases/download/v$PortableScrcpyVersion/scrcpy-win64-v$PortableScrcpyVersion.zip"
+    if (-not (Invoke-Download $url "$zip.part")) {
+        Stop-WithError 'download failed, see the message above. Behind a proxy or a corporate network, try another network.'
+    }
+    if ((Get-Sha256 "$zip.part") -ne $PortableScrcpySha256) {
+        Remove-Item -LiteralPath "$zip.part"
+        Stop-WithError 'corrupted download, run the kit again.'
+    }
+    Move-Item -LiteralPath "$zip.part" -Destination $zip -Force
+    Expand-Archive -LiteralPath $zip -DestinationPath $ToolsDir -Force
+    Remove-Item -LiteralPath $zip
+    Set-Content -LiteralPath (Join-Path $folder '.ready') -Value 'ok'
+    return $exe
+}
+
+function Invoke-Adb {
+    $output = & $script:Adb @args 2>&1 | ForEach-Object { "$_" }
+    return $output
+}
+
+# ---------- Sessions ----------
+
+# A process of this session: same id, name and start time as recorded, so that a reused id is never touched
+function Test-OwnProcess($Entry, [string]$Name) {
+    if (-not $Entry -or $Entry.id -le 0) {
+        return $false
+    }
+    $process = Get-Process -Id $Entry.id -ErrorAction SilentlyContinue
+    if (-not $process -or "$($process.ProcessName).exe" -ne $Name) {
+        return $false
+    }
+    try {
+        return ($process.StartTime.ToFileTimeUtc() -eq [long]$Entry.start)
+    } catch {
+        return $false
+    }
+}
+
+function Get-Descendants([int]$ProcessId) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $byId = @{}
+    foreach ($process in $all) {
+        $byId[[int]$process.ProcessId] = $process
+    }
+    $found = @{}
+    $parents = @($ProcessId)
+    while ($parents.Count -gt 0) {
+        $next = @()
+        foreach ($process in $all) {
+            $id = [int]$process.ProcessId
+            $parentId = [int]$process.ParentProcessId
+            if ($found.ContainsKey($id) -or $parents -notcontains $parentId -or -not $byId.ContainsKey($parentId)) {
+                continue
+            }
+            # Windows keeps the id of an exited parent: a real child was created after its parent
+            if ($process.CreationDate -lt $byId[$parentId].CreationDate) {
+                continue
+            }
+            $found[$id] = $process
+            $next += $id
+        }
+        $parents = $next
+    }
+    return @($found.Values)
+}
+
+function Get-ProcessEntry($Process) {
+    $start = 0
+    try {
+        $start = $Process.StartTime.ToFileTimeUtc()
+    } catch {
+    }
+    return [ordered]@{ id = $Process.Id; start = $start }
+}
+
+function Stop-Session([string]$Folder) {
+    $stateFile = Join-Path $Folder '.recording'
+    if (-not (Test-Path -LiteralPath $stateFile)) {
+        return
+    }
+    $state = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if (Test-OwnProcess $state.live 'cmd.exe') {
+        # Stopping adb first lets curl reach the end of the logs and close the upload properly
+        Get-Descendants $state.live.id | Where-Object { $_.Name -eq 'adb.exe' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        for ($i = 0; $i -lt 10 -and (Get-Process -Id $state.live.id -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Milliseconds 500
+        }
+        if (Get-Process -Id $state.live.id -ErrorAction SilentlyContinue) {
+            & taskkill.exe /pid $state.live.id /t /f 2>&1 | Out-Null
+        }
+    }
+    if (Test-OwnProcess $state.logcat 'adb.exe') {
+        Stop-Process -Id $state.logcat.id -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-OwnProcess $state.scrcpy 'scrcpy.exe') {
+        # Closing the window lets scrcpy finish the video file properly
+        & taskkill.exe /pid $state.scrcpy.id 2>&1 | Out-Null
+        for ($i = 0; $i -lt 20 -and (Get-Process -Id $state.scrcpy.id -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Seconds 1
+        }
+        Stop-Process -Id $state.scrcpy.id -Force -ErrorAction SilentlyContinue
+    }
+    $log = Join-Path $Folder 'scrcpy.log'
+    $parts = @('scrcpy.out', 'scrcpy.err') | ForEach-Object { Join-Path $Folder $_ } | Where-Object { Test-Path -LiteralPath $_ }
+    if ($parts) {
+        Get-Content -LiteralPath $parts | Set-Content -LiteralPath $log
+        Remove-Item -LiteralPath $parts
+    }
+    Remove-Item -LiteralPath $stateFile
+}
+
+function Send-Session([string]$Folder, $Config) {
+    $session = Split-Path -Leaf $Folder
+    Write-Host " - Sending session $session..."
+    $failed = $false
+    foreach ($name in $SessionFiles) {
+        $file = Join-Path $Folder $name
+        if (-not (Test-Path -LiteralPath $file) -or (Get-Item -LiteralPath $file).Length -eq 0) {
+            continue
+        }
+        & $Curl --ssl-no-revoke -fS --progress-bar -o NUL -T $file -H "Authorization: Bearer $($Config.token)" -H "X-Session: $session" "$($Config.server)/upload/$name"
+        if ($LASTEXITCODE -ne 0) {
+            $failed = $true
+        }
+    }
+    if ($failed) {
+        Write-Host '   Some files could not be sent: they will be sent on the next run.'
+        return
+    }
+    Remove-Item -LiteralPath (Join-Path $Folder '.to-send')
+    Write-Host '   Sent.'
+}
+
+function Send-PendingSessions($Config) {
+    if (-not $Config.server -or -not $Config.token) {
+        return
+    }
+    foreach ($folder in Get-ChildItem -LiteralPath $SessionsDir -Directory) {
+        if ((Test-Path -LiteralPath (Join-Path $folder.FullName '.to-send')) -and -not (Test-Path -LiteralPath (Join-Path $folder.FullName '.recording'))) {
+            Send-Session $folder.FullName $Config
+        }
+    }
+}
+
+# ---------- App ----------
+
+function Get-RemoteStamp([string]$Url) {
+    $headers = & $Curl --ssl-no-revoke -fsSIL $Url 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return ''
+    }
+    $last = ($headers -join "`n") -split "`n(?=HTTP/)" | Select-Object -Last 1
+    $stamp = ($last -split "`n" | Where-Object { $_ -match '^(etag|last-modified|content-length):' } | Sort-Object) -join ';'
+    return $stamp.Trim()
+}
+
+# Returns the app to install (path, and package name when known), or $null when there is none.
+# A file dropped in the kit folder may be any app: the configured package name does not apply to it.
+function Get-App($Config) {
+    $dropped = Get-ChildItem -LiteralPath $KitDir -File -Filter '*.apk' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($dropped) {
+        Write-Host " - App: $($dropped.Name), found in the kit folder"
+        return [pscustomobject]@{ path = $dropped.FullName; package = '' }
+    }
+    if (-not $Config.apk) {
+        return $null
+    }
+    if ($Config.apk -notmatch '^https?://') {
+        if (-not (Test-Path -LiteralPath $Config.apk)) {
+            Stop-WithError "app file not found: $($Config.apk)"
+        }
+        Write-Host " - App: $($Config.apk)"
+        return [pscustomobject]@{ path = $Config.apk; package = $Config.package }
+    }
+    $apk = Join-Path $AppDir 'app.apk'
+    $stampFile = Join-Path $AppDir 'app.source'
+    # Downloaded again unless the server says the file has not changed
+    $stamp = Get-RemoteStamp $Config.apk
+    $source = "$($Config.apk)|$stamp"
+    if ($stamp -and (Test-Path -LiteralPath $apk) -and (Test-Path -LiteralPath $stampFile)) {
+        if ((Get-Content -LiteralPath $stampFile -Raw).Trim() -eq $source) {
+            Write-Host ' - App: already downloaded'
+            return [pscustomobject]@{ path = $apk; package = $Config.package }
+        }
+    }
+    Write-Host ' - App: downloading...'
+    if (-not (Invoke-Download $Config.apk "$apk.part")) {
+        Remove-Item -LiteralPath "$apk.part" -ErrorAction SilentlyContinue
+        $sameLink = (Test-Path -LiteralPath $stampFile) -and (Get-Content -LiteralPath $stampFile -Raw).Trim().StartsWith("$($Config.apk)|")
+        if ($sameLink -and (Test-Path -LiteralPath $apk)) {
+            Write-Host ' - App: the download failed, using the copy downloaded before from the same link.'
+            return [pscustomobject]@{ path = $apk; package = $Config.package }
+        }
+        Stop-WithError 'the app could not be downloaded, see the message above. A 404 error means the link is no longer valid: ask the team for a new one.'
+    }
+    if (-not (Test-ApkFile "$apk.part")) {
+        Remove-Item -LiteralPath "$apk.part"
+        Stop-WithError 'the app link did not give an app file (a login page?). The link must download the file directly: ask the team for another one.'
+    }
+    Move-Item -LiteralPath "$apk.part" -Destination $apk -Force
+    Set-Content -LiteralPath $stampFile -Value $source -Encoding UTF8
+    return [pscustomobject]@{ path = $apk; package = $Config.package }
+}
+
+# An app file is a zip file: it starts with "PK"
+function Test-ApkFile([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $bytes = New-Object byte[] 2
+        return ($stream.Read($bytes, 0, 2) -eq 2 -and $bytes[0] -eq 0x50 -and $bytes[1] -eq 0x4B)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-InstalledHash([string]$Package) {
+    $path = Invoke-Adb shell pm path $Package | Where-Object { $_ -like 'package:*' } | Select-Object -First 1
+    if (-not $path) {
+        return ''
+    }
+    $path = $path.Substring(8).Trim()
+    $hash = Invoke-Adb shell sha256sum $path | Select-Object -First 1
+    return ("$hash" -split '\s+')[0].ToLower()
+}
+
+function Install-App([string]$Apk, [string]$Package) {
+    Write-Host ' - Installing the app...'
+    $output = (Invoke-Adb install -r -d -t $Apk) -join "`n"
+    if ($output -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE') {
+        # The package to replace is the one named by the failure, else the configured one
+        $conflict = $Package
+        if ($output -match '(?:Existing package|Package) ([A-Za-z0-9_.]+) signatures do not match') {
+            $conflict = $Matches[1]
+        }
+        if ($conflict) {
+            Write-Host " - The installed app ($conflict) cannot be updated by this one: uninstalling it..."
+            Invoke-Adb uninstall $conflict | Out-Null
+            $output = (Invoke-Adb install -t $Apk) -join "`n"
+        }
+    }
+    if ($output -notmatch '(?m)^Success') {
+        Write-Host $output
+        Write-Host ''
+        Write-Host ' Common causes: not enough storage on the phone, "Install via USB"'
+        Write-Host ' disabled (Xiaomi), or the install prompt not accepted on the phone.'
+        Stop-WithError 'the app could not be installed.'
+    }
+    Write-Host ' - Installed. Open the app on the phone and set it up if needed.'
+}
+
+# ---------- Main ----------
+
+New-Item -ItemType Directory -Force -Path $SessionsDir, $ToolsDir, $AppDir | Out-Null
+
+if (-not $NoUpdate) {
+    Update-Kit
+}
+
+try {
+    $lock = [IO.File]::Open((Join-Path $KitDir '.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+} catch {
+    Write-Host ' [ERROR] The debug kit is already running in another window.' -ForegroundColor Red
+    [void](Read-Host 'Press Enter to close this window')
+    exit 1
+}
+
+$Config = [pscustomobject]@{ server = ''; token = ''; apk = ''; package = '' }
+if (Test-Path -LiteralPath $ConfigFile) {
+    $saved = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
+    foreach ($key in 'server', 'token', 'apk', 'package') {
+        if ($saved.$key) {
+            $Config.$key = [string]$saved.$key
+        }
+    }
+}
+$Config.server = $Config.server.TrimEnd('/')
+
+Write-Host "Android debug kit $KitVersion"
+Write-Host "Folder: $KitDir"
+
+Write-Step 'Step 1/4: debug environment'
+if (-not (Test-Path -LiteralPath $Curl)) {
+    Stop-WithError 'curl.exe not found: this version of Windows is too old.'
+}
+$scrcpy = Find-InstalledScrcpy
+if (-not $scrcpy) {
+    Install-ScrcpyWithWinget
+    $scrcpy = Find-InstalledScrcpy
+}
+if ($scrcpy) {
+    Write-Host " - scrcpy: $scrcpy"
+} else {
+    $scrcpy = Get-PortableScrcpy
+    Write-Host ' - scrcpy: portable copy'
+}
+$sdkAdb = Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
+if (Test-Path -LiteralPath $sdkAdb) {
+    $script:Adb = $sdkAdb
+    Write-Host ' - adb: Android SDK of this computer'
+} else {
+    $script:Adb = Join-Path (Split-Path -Parent $scrcpy) 'adb.exe'
+    $script:OwnAdb = $true
+    Write-Host ' - adb: bundled with scrcpy'
+}
+# scrcpy uses the same adb, so that two adb versions never fight over the phone
+$env:ADB = $script:Adb
+# Started apart and waited for with WaitForExit: Start-Process -Wait would also wait for the adb server
+(Start-Process -FilePath $script:Adb -ArgumentList 'start-server' -WindowStyle Hidden -PassThru).WaitForExit()
+
+foreach ($folder in Get-ChildItem -LiteralPath $SessionsDir -Directory) {
+    Stop-Session $folder.FullName
+}
+
+Write-Step 'Step 2/4: phone connection'
+Write-Host ' Plug the phone in with USB, with USB debugging enabled.'
+$lastState = ''
+while ($true) {
+    $devices = @(Invoke-Adb devices | Where-Object { $_ -match '^\S+\t\S+' })
+    $state = 'none'
+    if ($devices.Count -gt 1) {
+        $state = 'several'
+    } elseif ($devices.Count -eq 1) {
+        $state = ($devices[0] -split '\s+')[1]
+    }
+    if ($state -ne $lastState) {
+        switch ($state) {
+            'device' { }
+            'none' { Write-Host ' - No phone detected. Check the cable (not a charge-only one) and USB debugging.' }
+            'unauthorized' { Write-Host ' - Unlock the phone and tap "Allow" on the USB debugging prompt.' }
+            'offline' { Write-Host ' - The phone is not responding. Unplug it and plug it back in.' }
+            'several' { Write-Host ' - More than one device is connected. Unplug the others.' }
+            default { Write-Host " - Phone state: $state. Unlock it, then unplug it and plug it back in." }
+        }
+    }
+    $lastState = $state
+    if ($state -eq 'device') {
+        break
+    }
+    Start-Sleep -Seconds 2
+}
+$model = (Invoke-Adb shell getprop ro.product.model | Select-Object -First 1)
+$android = (Invoke-Adb shell getprop ro.build.version.release | Select-Object -First 1)
+Write-Host " - Phone connected: $model, Android $android"
+
+Write-Step 'Step 3/4: app to test'
+$app = Get-App $Config
+if (-not $app) {
+    Write-Host ' - No app to install: the app already on the phone is used.'
+} else {
+    $expected = Get-Sha256 $app.path
+    $installed = ''
+    if ($app.package) {
+        $installed = Get-InstalledHash $app.package
+    }
+    if ($installed -and $installed -eq $expected) {
+        Write-Host ' - This app is already installed: nothing to do.'
+    } else {
+        Write-Host ''
+        Write-Host ' The app is going to be installed.'
+        Write-Host ' WARNING: if the phone has another version of the app that cannot be'
+        Write-Host ' updated, it is uninstalled and its data is erased.'
+        Write-Host ''
+        $answer = Read-Host 'Type YES then Enter to continue'
+        if ($answer -ne 'YES') {
+            Write-Host ' Cancelled: nothing was changed.'
+            [void](Read-Host 'Press Enter to close this window')
+            Exit-Kit 0
+        }
+        Install-App $app.path $app.package
+        Write-Host ''
+        [void](Read-Host 'When the app is ready on the phone, press Enter to go on (step 4)')
+    }
+}
+
+Write-Step 'Step 4/4: recording the bug'
+Send-PendingSessions $Config
+Write-Host ' A window will show the phone screen and record it as a video,'
+Write-Host ' while the phone logs are recorded.'
+Write-Host " Everything is kept on this computer, in $SessionsDir."
+$send = $false
+if ($Config.server -and $Config.token) {
+    Write-Host ''
+    $answer = Read-Host "Also send the video and the logs to the team ($(([uri]$Config.server).Host))? (Y/N)"
+    $send = ($answer -match '^(y|yes)$')
+}
+Write-Host ''
+Write-Host ' When you press Enter, the recording STARTS: a window opens with the'
+Write-Host ' phone screen. Then reproduce the bug on the phone.'
+[void](Read-Host 'Press Enter to start recording')
+
+$session = Get-Date -Format 'yyyyMMdd-HHmmss'
+$out = Join-Path $SessionsDir $session
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+if ($send) {
+    Set-Content -LiteralPath (Join-Path $out '.to-send') -Value 'send'
+}
+
+# The children read an empty input: adb forwards its input to the phone, and would take the Enter typed here
+$noInput = Join-Path $out '.no-input'
+Set-Content -LiteralPath $noInput -Value $null
+$before = Start-Process -FilePath $script:Adb -ArgumentList 'logcat -d -v threadtime' -NoNewWindow -PassThru -RedirectStandardInput $noInput `
+    -RedirectStandardOutput (Join-Path $out 'logcat-before.txt') -RedirectStandardError (Join-Path $out 'logcat-before.err')
+$before.WaitForExit()
+Remove-Item -LiteralPath (Join-Path $out 'logcat-before.err') -ErrorAction SilentlyContinue
+Invoke-Adb logcat -c | Out-Null
+
+$state = [ordered]@{ scrcpy = $null; logcat = $null; live = $null }
+$screen = Start-Process -FilePath $scrcpy -ArgumentList "$ScrcpyOptions `"--record=$(Join-Path $out 'screen.mkv')`"" -NoNewWindow -PassThru -RedirectStandardInput $noInput `
+    -RedirectStandardOutput (Join-Path $out 'scrcpy.out') -RedirectStandardError (Join-Path $out 'scrcpy.err')
+$state.scrcpy = Get-ProcessEntry $screen
+$logcat = Start-Process -FilePath $script:Adb -ArgumentList 'logcat -v threadtime' -NoNewWindow -PassThru -RedirectStandardInput $noInput `
+    -RedirectStandardOutput (Join-Path $out 'logcat-local.txt') -RedirectStandardError (Join-Path $out 'logcat-local.err')
+$state.logcat = Get-ProcessEntry $logcat
+if ($send) {
+    $pipe = "/c `"`"$($script:Adb)`" logcat -v threadtime | `"$Curl`" --ssl-no-revoke -fsS -T - -H `"Authorization: Bearer $($Config.token)`" -H `"X-Session: $session`" `"$($Config.server)/ingest`"`""
+    $live = Start-Process -FilePath $env:ComSpec -ArgumentList $pipe -NoNewWindow -PassThru -RedirectStandardInput $noInput `
+        -RedirectStandardOutput (Join-Path $out 'live.out') -RedirectStandardError (Join-Path $out 'live.err')
+    $state.live = Get-ProcessEntry $live
+}
+$state | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out '.recording')
+
+Start-Sleep -Seconds 3
+if ($screen.HasExited) {
+    Stop-Session $out
+    Remove-Item -LiteralPath (Join-Path $out '.to-send') -ErrorAction SilentlyContinue
+    Get-Content -LiteralPath (Join-Path $out 'scrcpy.log') -Tail 15 -ErrorAction SilentlyContinue
+    Stop-WithError 'the screen window could not start, see the message above.'
+}
+
+Write-Host " - RECORDING (session $session)."
+if ($send) {
+    Write-Host ' - Logs are sent live; the video is sent at the end.'
+}
+Write-Host ''
+Write-Host ' Reproduce the bug on the phone, then come back here.'
+[void](Read-Host 'Press Enter to stop recording')
+
+Stop-Session $out
+Remove-Item -LiteralPath (Join-Path $out 'logcat-local.err'), (Join-Path $out 'live.out'), (Join-Path $out 'live.err'), $noInput -ErrorAction SilentlyContinue
+Write-Host ' - Recording stopped.'
+
+$zip = Join-Path $SessionsDir "$session.zip"
+$files = $SessionFiles | ForEach-Object { Join-Path $out $_ } | Where-Object { Test-Path -LiteralPath $_ }
+if ($files) {
+    Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+}
+if ($send) {
+    Send-PendingSessions $Config
+}
+
+Write-Host ''
+Write-Host " Done. Video and logs: $out"
+if (Test-Path -LiteralPath $zip) {
+    Write-Host " Everything in one file, to send to the team if needed: $zip"
+    Start-Process -FilePath explorer.exe -ArgumentList "/select,`"$zip`""
+}
+[void](Read-Host 'Press Enter to close this window')
+Exit-Kit 0
