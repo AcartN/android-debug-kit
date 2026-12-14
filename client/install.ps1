@@ -2,14 +2,13 @@
 # https://github.com/AcartN/android-debug-kit
 #
 #   irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1))) -Server https://logs.example.com -Token <token> -Apk <link or path> -Package <package name>
+#   & ([scriptblock]::Create((irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1))) -Server https://logs.example.com -Token <token> -Apk <link or path>
 #
 # The options are saved: running the command again without them keeps the previous ones.
 param(
     [string]$Server,
     [string]$Token,
-    [string]$Apk,
-    [string]$Package
+    [string]$Apk
 )
 
 & {
@@ -33,7 +32,7 @@ param(
     }
 
     $configFile = Join-Path $kit 'config.json'
-    $config = [ordered]@{ server = ''; token = ''; apk = ''; package = '' }
+    $config = [ordered]@{ server = ''; token = ''; apk = '' }
     if (Test-Path -LiteralPath $configFile) {
         $saved = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
         foreach ($key in @($config.Keys)) {
@@ -63,4 +62,4 @@ param(
 
     Write-Host "Kit folder: $kit (double-click debug-kit.cmd there to start it again)"
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $kitScript -NoUpdate
-} @{ server = $Server; token = $Token; apk = $Apk; package = $Package }
+} @{ server = $Server; token = $Token; apk = $Apk }

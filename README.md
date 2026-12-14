@@ -36,7 +36,7 @@ On the computer, open PowerShell (right-click the Start button > "Terminal" on W
    terminal and press Enter.
 
 At the end, if the team gave you an upload link (`https://.../send/...`), paste it in the terminal:
-the video and the logs are sent, and the link is kept for the next recordings. Otherwise press
+the video and the logs are sent (the link is asked again on the next recording). Otherwise press
 Enter: the File Explorer shows the zip of the session, to send to the team another way.
 
 To start again later: run the same command, or double-click `debug-kit.cmd` in the
@@ -55,36 +55,34 @@ irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install
 ```
 
 With a [server](server/README.md), give the tester an upload link too (`tokens link` prints it):
-they paste it at the end of the recording, and the kit sends the session. The link holds the
-tester's token. Once the server has accepted it, it is kept for the next recordings, which then
-also send the logs live. Tell the tester not to open it in a browser: it is only for the kit.
+they paste it at the end of each recording, and the kit sends the session. The link holds the
+tester's token and is not saved: it is asked again on every recording. Tell the tester not to open
+it in a browser: it is only for the kit. To also send the logs live, give `-Server` and `-Token`.
 
 With options:
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1))) -Apk https://files.example.com/app-debug.apk -Package com.example.app
+& ([scriptblock]::Create((irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1))) -Apk https://files.example.com/app-debug.apk
 ```
 
 | Option | Meaning |
 |---|---|
 | `-Apk` | the app to install: a direct download link, or a file path. A link is downloaded again only when the file changes on the server |
-| `-Package` | the package name of that app (`com.example.app`). With it, the kit skips the install when the same app is already on the phone, and can replace a version that cannot be updated |
-| `-Server` | your [server](server/README.md), to receive the sessions |
+| `-Server` | your [server](server/README.md), to receive every session, logs included live |
 | `-Token` | the tester's token on that server |
+
+The kit reads the package name inside the app file: it skips the install when the same app is
+already on the phone, and can replace a version that Android refuses to update (after the tester
+confirms, since the app's data is then erased).
 
 Options are saved in `AndroidDebugKit\config.json`: later runs keep them. To change the app, run
 the command again with the new `-Apk`, or let the tester drag the new `.apk` file into the terminal
 at step 3: the kit remembers it for the next runs, instead of the link given before. If the link
 fails (expired, needs a login), the kit says so at step 3 and the tester can drag a file instead.
 
-An app downloaded from your link may replace an installed version that Android refuses to update
-(the app is uninstalled first, after the tester's confirmation). An app file (not a link), for example one dragged by the tester,
-only replaces the app Android names as conflicting; a downgrade then has to be uninstalled by hand.
-
 The link given to `-Apk` must download the file directly (for example a Nextcloud public share link
 with `/download` at the end). Links that need a login, like Slack files or a private cloud, do not work:
-send the file itself, and the tester drags it into the terminal at step 3. Give `-Package` anyway,
-so that the kit knows when that app is already installed.
+send the file itself, and the tester drags it into the terminal at step 3.
 
 ### Why a command and not a downloaded script
 

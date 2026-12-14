@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.2.2'
+$KitVersion = '1.3.0'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -316,10 +316,90 @@ function Get-RemoteStamp([string]$Url) {
     return $stamp.Trim()
 }
 
-# An app to install: its file, the package name used to see whether it is already installed, and whether
-# that package may be uninstalled when Android refuses the update (only for an app downloaded from the team's link)
-function New-App([string]$Path, [string]$Package, [bool]$Configured) {
-    return [pscustomobject]@{ path = $Path; package = $Package; configured = $Configured }
+# The package name written in the app file (binary AndroidManifest.xml), or '' when it cannot be read
+function Get-ApkPackage([string]$Path) {
+    try {
+        Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+        $zip = [IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $entry = $zip.GetEntry('AndroidManifest.xml')
+            if (-not $entry) {
+                return ''
+            }
+            $source = $entry.Open()
+            $memory = New-Object IO.MemoryStream
+            $source.CopyTo($memory)
+            $source.Dispose()
+            $data = $memory.ToArray()
+        } finally {
+            $zip.Dispose()
+        }
+        $strings = New-Object 'System.Collections.Generic.List[string]'
+        $offset = [long][BitConverter]::ToUInt16($data, 2)
+        while ($offset + 8 -le $data.Length) {
+            $type = [BitConverter]::ToUInt16($data, $offset)
+            $headerSize = [BitConverter]::ToUInt16($data, $offset + 2)
+            $size = [long][BitConverter]::ToUInt32($data, $offset + 4)
+            if ($size -lt 8) {
+                break
+            }
+            if ($type -eq 0x0001) {
+                # String pool, in UTF-8 or UTF-16
+                $count = [BitConverter]::ToUInt32($data, $offset + 8)
+                $utf8 = ([BitConverter]::ToUInt32($data, $offset + 16) -band 0x100) -ne 0
+                $start = [long][BitConverter]::ToUInt32($data, $offset + 20)
+                for ($i = 0; $i -lt $count; $i++) {
+                    $at = $offset + $start + [BitConverter]::ToUInt32($data, $offset + $headerSize + 4 * $i)
+                    if ($utf8) {
+                        if ($data[$at] -band 0x80) {
+                            $at += 2
+                        } else {
+                            $at += 1
+                        }
+                        $length = [int]$data[$at]
+                        $at += 1
+                        if ($length -band 0x80) {
+                            $length = (($length -band 0x7F) -shl 8) -bor $data[$at]
+                            $at += 1
+                        }
+                        $strings.Add([Text.Encoding]::UTF8.GetString($data, $at, $length))
+                    } else {
+                        $length = [int][BitConverter]::ToUInt16($data, $at)
+                        $at += 2
+                        if ($length -band 0x8000) {
+                            $length = (($length -band 0x7FFF) -shl 16) -bor [BitConverter]::ToUInt16($data, $at)
+                            $at += 2
+                        }
+                        $strings.Add([Text.Encoding]::Unicode.GetString($data, $at, 2 * $length))
+                    }
+                }
+            } elseif ($type -eq 0x0102 -and $strings[[int][BitConverter]::ToUInt32($data, $offset + 20)] -eq 'manifest') {
+                # The <manifest> element: its "package" attribute
+                $attributeStart = [BitConverter]::ToUInt16($data, $offset + 24)
+                $attributeSize = [BitConverter]::ToUInt16($data, $offset + 26)
+                $attributeCount = [BitConverter]::ToUInt16($data, $offset + 28)
+                for ($i = 0; $i -lt $attributeCount; $i++) {
+                    $at = $offset + 16 + $attributeStart + $attributeSize * $i
+                    if ($strings[[int][BitConverter]::ToUInt32($data, $at + 4)] -eq 'package') {
+                        $raw = [BitConverter]::ToUInt32($data, $at + 8)
+                        if ($raw -eq [uint32]::MaxValue) {
+                            $raw = [BitConverter]::ToUInt32($data, $at + 16)
+                        }
+                        return $strings[[int]$raw]
+                    }
+                }
+                return ''
+            }
+            $offset += $size
+        }
+    } catch {
+    }
+    return ''
+}
+
+# An app to install: its file, and its package name, used to see whether it is already installed
+function New-App([string]$Path) {
+    return [pscustomobject]@{ path = $Path; package = (Get-ApkPackage $Path) }
 }
 
 # Returns the app to install, or $null when there is none (the tester can then drag one in)
@@ -333,7 +413,7 @@ function Get-App($Config) {
             return $null
         }
         Write-Host " - App: $($Config.apk)"
-        return New-App $Config.apk $Config.package $false
+        return New-App $Config.apk
     }
     $apk = Join-Path $AppDir 'app.apk'
     $stampFile = Join-Path $AppDir 'app.source'
@@ -343,7 +423,7 @@ function Get-App($Config) {
     if ($stamp -and (Test-Path -LiteralPath $apk) -and (Test-Path -LiteralPath $stampFile)) {
         if ((Get-Content -LiteralPath $stampFile -Raw).Trim() -eq $source) {
             Write-Host ' - App: already downloaded'
-            return New-App $apk $Config.package $true
+            return New-App $apk
         }
     }
     Write-Host ' - App: downloading...'
@@ -352,7 +432,7 @@ function Get-App($Config) {
         $sameLink = (Test-Path -LiteralPath $stampFile) -and (Get-Content -LiteralPath $stampFile -Raw).Trim().StartsWith("$($Config.apk)|")
         if ($sameLink -and (Test-Path -LiteralPath $apk)) {
             Write-Host ' - App: the download failed, using the copy downloaded before from the same link.'
-            return New-App $apk $Config.package $true
+            return New-App $apk
         }
         Write-Host ' - The app could not be downloaded, see the message above. A 404 error means the link'
         Write-Host '   is no longer valid. Ask the team for the app file, and drag it in below.'
@@ -366,7 +446,7 @@ function Get-App($Config) {
     }
     Move-Item -LiteralPath "$apk.part" -Destination $apk -Force
     Set-Content -LiteralPath $stampFile -Value $source -Encoding UTF8
-    return New-App $apk $Config.package $true
+    return New-App $apk
 }
 
 # A path given by dragging a file into the terminal: quoted when it has spaces, sometimes with a leading "& "
@@ -403,15 +483,12 @@ function Get-InstalledHash([string]$Package) {
     return ("$hash" -split '\s+')[0].ToLower()
 }
 
-function Install-App([string]$Apk, [string]$Package, [bool]$Configured) {
+function Install-App([string]$Apk, [string]$Package) {
     Write-Host ' - Installing the app on the phone. This can take a minute or two, please wait...'
     $output = (Invoke-Adb install -r -d -t $Apk) -join "`n"
     if ($output -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE') {
-        # The package to replace is the one named by the failure, else the configured one for the configured app
-        $conflict = ''
-        if ($Configured) {
-            $conflict = $Package
-        }
+        # The package to replace is the one named by the failure, else the app's own package
+        $conflict = $Package
         if ($output -match '(?:Existing package|Package) ([A-Za-z0-9_.]+) signatures do not match') {
             $conflict = $Matches[1]
         }
@@ -449,10 +526,10 @@ try {
     exit 1
 }
 
-$Config = [pscustomobject]@{ server = ''; token = ''; apk = ''; package = '' }
+$Config = [pscustomobject]@{ server = ''; token = ''; apk = '' }
 if (Test-Path -LiteralPath $ConfigFile) {
     $saved = Get-Content -LiteralPath $ConfigFile -Raw | ConvertFrom-Json
-    foreach ($key in 'server', 'token', 'apk', 'package') {
+    foreach ($key in 'server', 'token', 'apk') {
         if ($saved.$key) {
             $Config.$key = [string]$saved.$key
         }
@@ -552,7 +629,7 @@ while ($true) {
         $given = (Resolve-Path -LiteralPath $given).ProviderPath
     }
     if ([IO.Path]::IsPathRooted($given) -and (Test-Path -LiteralPath $given -PathType Leaf) -and $given -like '*.apk' -and (Test-ApkFile $given)) {
-        $app = New-App $given $Config.package $false
+        $app = New-App $given
         $Config.apk = $given
         Save-Config $Config
         Write-Host " - App: $given"
@@ -584,7 +661,7 @@ if (-not $app) {
             [void](Read-Host 'Press Enter to close this window')
             Exit-Kit 0
         }
-        Install-App $app.path $app.package $app.configured
+        Install-App $app.path $app.package
         Write-Host ''
         [void](Read-Host 'When the app is ready on the phone, press Enter to go on (step 4)')
     }
@@ -680,13 +757,11 @@ if (-not $send -and -not ($Config.server -and $Config.token)) {
             Write-Host ' - This is not an upload link (https://.../send/...). Try again, or press Enter alone.'
             continue
         }
-        # The link is kept only once the server has accepted it
+        # The link is used for this recording only: it is asked again next time
         $Config.server = $Matches[1]
         $Config.token = $Matches[2]
         Set-Content -LiteralPath (Join-Path $out '.to-send') -Value 'send'
         if (Send-Session $out $Config) {
-            Save-Config $Config
-            Write-Host ' - Link saved: the next recordings can be sent live.'
             break
         }
         Remove-Item -LiteralPath (Join-Path $out '.to-send') -ErrorAction SilentlyContinue
