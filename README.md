@@ -33,8 +33,9 @@ On the computer, open PowerShell (right-click the Start button > "Terminal" on W
 4. **Recording**: a window shows the phone screen. Reproduce the bug, then come back to the
    terminal and press Enter.
 
-At the end, the File Explorer shows the zip of the session: send it to the team (unless it was
-sent automatically).
+At the end, if the team gave you an upload link (`https://.../send/...`), paste it in the terminal:
+the video and the logs are sent, and the link is kept for the next recordings. Otherwise press
+Enter: the File Explorer shows the zip of the session, to send to the team another way.
 
 To start again later: run the same command, or double-click `debug-kit.cmd` in the
 `AndroidDebugKit` folder of your user profile. The kit updates itself to the latest version on each
@@ -50,6 +51,11 @@ The simplest command records locally and produces a zip:
 ```powershell
 irm https://github.com/AcartN/android-debug-kit/releases/latest/download/install.ps1 | iex
 ```
+
+With a [server](server/README.md), give the tester an upload link too (`tokens link` prints it):
+they paste it at the end of the recording, and the kit sends the session. The link holds the
+tester's token. Once the server has accepted it, it is kept for the next recordings, which then
+also send the logs live. Tell the tester not to open it in a browser: it is only for the kit.
 
 With options:
 

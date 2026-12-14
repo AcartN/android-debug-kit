@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.1.0'
+$KitVersion = '1.2.0'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -278,11 +278,12 @@ function Send-Session([string]$Folder, $Config) {
         }
     }
     if ($failed) {
-        Write-Host '   Some files could not be sent: they will be sent on the next run.'
-        return
+        Write-Host '   Some files could not be sent, see the message above.'
+        return $false
     }
     Remove-Item -LiteralPath (Join-Path $Folder '.to-send')
     Write-Host '   Sent.'
+    return $true
 }
 
 function Send-PendingSessions($Config) {
@@ -291,7 +292,10 @@ function Send-PendingSessions($Config) {
     }
     foreach ($folder in Get-ChildItem -LiteralPath $SessionsDir -Directory) {
         if ((Test-Path -LiteralPath (Join-Path $folder.FullName '.to-send')) -and -not (Test-Path -LiteralPath (Join-Path $folder.FullName '.recording'))) {
-            Send-Session $folder.FullName $Config
+            if (-not (Send-Session $folder.FullName $Config)) {
+                Write-Host '   They will be sent on the next run. An error 401 means the upload link is no'
+                Write-Host '   longer valid: ask the team for a new one.'
+            }
         }
     }
 }
@@ -646,7 +650,37 @@ $files = $SessionFiles | ForEach-Object { Join-Path $out $_ } | Where-Object { T
 if ($files) {
     Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
 }
-if ($send) {
+# No server given in the command: the tester can still paste the upload link the team gave
+if (-not $send -and -not ($Config.server -and $Config.token)) {
+    Write-Host ''
+    Write-Host ' To send the video and logs to the team, paste the upload link they gave you,'
+    Write-Host ' then press Enter. Press Enter alone to keep them on this computer only.'
+    while ($true) {
+        $link = "$(Read-Host 'Upload link')".Trim().Trim('"', "'", '<', '>', ' ')
+        if (-not $link) {
+            break
+        }
+        # The last "/send/" wins, so that a server behind a path prefix works too
+        if ($link -notmatch '^(https?://[^/\s?#]+(?:/[^\s?#]*?)?)/send/([A-Za-z0-9_-]{20,})/?$') {
+            Write-Host ' - This is not an upload link (https://.../send/...). Try again, or press Enter alone.'
+            continue
+        }
+        # The link is kept only once the server has accepted it
+        $Config.server = $Matches[1]
+        $Config.token = $Matches[2]
+        Set-Content -LiteralPath (Join-Path $out '.to-send') -Value 'send'
+        if (Send-Session $out $Config) {
+            Save-Config $Config
+            Write-Host ' - Link saved: the next recordings can be sent live.'
+            break
+        }
+        Remove-Item -LiteralPath (Join-Path $out '.to-send') -ErrorAction SilentlyContinue
+        $Config.server = ''
+        $Config.token = ''
+        Write-Host ' - This link was refused or the server could not be reached (error above).'
+        Write-Host '   Paste another link, or press Enter alone.'
+    }
+} elseif ($send) {
     Send-PendingSessions $Config
 }
 

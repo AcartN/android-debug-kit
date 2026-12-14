@@ -23,7 +23,7 @@ Without a server, the kit still works: it produces a zip that the tester sends y
 ```sh
 export LOGRELAY_PUBLIC_URL=https://logs.example.com
 python3 logrelay.py tokens add tester-1        # prints the token
-python3 logrelay.py tokens link tester-1       # prints the command to give to the tester
+python3 logrelay.py tokens link tester-1       # prints the upload link and the command to give to the tester
 python3 logrelay.py                            # listens on 127.0.0.1:8790
 ```
 

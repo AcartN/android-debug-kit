@@ -15,7 +15,7 @@ GET  /        (private)                : viewer page (live logs, sessions, video
 Tokens: named, reusable until revoked, one line "<name> <token>" each in LOGRELAY_TOKENS_FILE.
   logrelay.py tokens add <name>      create a token and print it
   logrelay.py tokens list            list the names
-  logrelay.py tokens link <name>     print the command to give to the tester
+  logrelay.py tokens link <name>     print the upload link and the command to give to the tester
   logrelay.py tokens revoke <name>   revoke a token
 
 Environment:
@@ -543,7 +543,10 @@ def tokens_cli(args: list[str]) -> int:
         if not PUBLIC_URL:
             print("set LOGRELAY_PUBLIC_URL to the public address of this server first", file=sys.stderr)
             return 1
-        print("& ([scriptblock]::Create((irm %s))) -Server '%s' -Token '%s'" % (INSTALL_URL, PUBLIC_URL, tokens[args[1]]))
+        print("upload link, pasted by the tester at the end of a recording:")
+        print("  %s/send/%s" % (PUBLIC_URL, tokens[args[1]]))
+        print("or a command that sends everything, logs included live:")
+        print("  & ([scriptblock]::Create((irm %s))) -Server '%s' -Token '%s'" % (INSTALL_URL, PUBLIC_URL, tokens[args[1]]))
         return 0
     if len(args) == 2 and args[0] == "revoke":
         if tokens.pop(args[1], None) is None:
