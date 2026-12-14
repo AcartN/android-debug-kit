@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.2.0'
+$KitVersion = '1.2.1'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -62,6 +62,7 @@ function Get-Sha256([string]$Path) {
 # ---------- Update ----------
 
 function Update-Kit {
+    Write-Host 'Checking for a new version of the kit...'
     $latest = "$PSCommandPath.new"
     & $Curl --ssl-no-revoke -fsSL -o $latest "https://github.com/$Repo/releases/latest/download/debug-kit.ps1"
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $latest)) {
@@ -134,6 +135,8 @@ function Install-ScrcpyWithWinget {
     }
     Write-Host " - scrcpy: $action with winget..."
     & winget.exe $action -e --id Genymobile.scrcpy --source winget --accept-source-agreements --accept-package-agreements
+    Write-Host ' - scrcpy: checking the installation. The first start of a new program can take'
+    Write-Host '   up to a minute while Windows scans it, please wait...'
     if (-not (Find-InstalledScrcpy)) {
         Set-Content -LiteralPath $marker -Value 'winget failed'
         Write-Host ' - scrcpy: winget could not install it, using a portable copy instead.'
@@ -400,7 +403,7 @@ function Get-InstalledHash([string]$Package) {
 }
 
 function Install-App([string]$Apk, [string]$Package, [bool]$Configured) {
-    Write-Host ' - Installing the app...'
+    Write-Host ' - Installing the app on the phone. This can take a minute or two, please wait...'
     $output = (Invoke-Adb install -r -d -t $Apk) -join "`n"
     if ($output -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE') {
         # The package to replace is the one named by the failure, else the configured one for the configured app
@@ -463,6 +466,7 @@ Write-Step 'Step 1/4: debug environment'
 if (-not (Test-Path -LiteralPath $Curl)) {
     Stop-WithError 'curl.exe not found: this version of Windows is too old.'
 }
+Write-Host ' - scrcpy: looking for it on this computer...'
 $scrcpy = Find-InstalledScrcpy
 if (-not $scrcpy) {
     Install-ScrcpyWithWinget
@@ -486,6 +490,7 @@ if (Test-Path -LiteralPath $sdkAdb) {
 # scrcpy uses the same adb, so that two adb versions never fight over the phone
 $env:ADB = $script:Adb
 # Started apart and waited for with WaitForExit: Start-Process -Wait would also wait for the adb server
+Write-Host ' - adb: starting...'
 (Start-Process -FilePath $script:Adb -ArgumentList 'start-server' -WindowStyle Hidden -PassThru).WaitForExit()
 
 foreach ($folder in Get-ChildItem -LiteralPath $SessionsDir -Directory) {
@@ -553,9 +558,11 @@ while ($true) {
 if (-not $app) {
     Write-Host ' - No app to install: the app already on the phone is used.'
 } else {
+    Write-Host ' - Checking the app file...'
     $expected = Get-Sha256 $app.path
     $installed = ''
     if ($app.package) {
+        Write-Host ' - Checking the app already on the phone...'
         $installed = Get-InstalledHash $app.package
     }
     if ($installed -and $installed -eq $expected) {
@@ -604,6 +611,7 @@ if ($send) {
 # The children read an empty input: adb forwards its input to the phone, and would take the Enter typed here
 $noInput = Join-Path $out '.no-input'
 Set-Content -LiteralPath $noInput -Value $null
+Write-Host ' - Saving the phone logs from before the recording...'
 $before = Start-Process -FilePath $script:Adb -ArgumentList 'logcat -d -v threadtime' -NoNewWindow -PassThru -RedirectStandardInput $noInput `
     -RedirectStandardOutput (Join-Path $out 'logcat-before.txt') -RedirectStandardError (Join-Path $out 'logcat-before.err')
 $before.WaitForExit()
@@ -641,6 +649,7 @@ Write-Host ''
 Write-Host ' Reproduce the bug on the phone, then come back here.'
 [void](Read-Host 'Press Enter to stop recording')
 
+Write-Host ' - Stopping the recording and finishing the video file, please wait...'
 Stop-Session $out
 Remove-Item -LiteralPath (Join-Path $out 'logcat-local.err'), (Join-Path $out 'live.out'), (Join-Path $out 'live.err'), $noInput -ErrorAction SilentlyContinue
 Write-Host ' - Recording stopped.'
@@ -648,6 +657,7 @@ Write-Host ' - Recording stopped.'
 $zip = Join-Path $SessionsDir "$session.zip"
 $files = $SessionFiles | ForEach-Object { Join-Path $out $_ } | Where-Object { Test-Path -LiteralPath $_ }
 if ($files) {
+    Write-Host ' - Creating the zip of the session...'
     Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
 }
 # No server given in the command: the tester can still paste the upload link the team gave
