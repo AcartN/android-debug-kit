@@ -9,13 +9,21 @@ permissions:
   contents: write
 
 jobs:
+  check-mac:
+    # The Mac scripts must parse with the bash 3.2 that comes with macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the Mac scripts parse
+        run: for f in client/*.sh; do /bin/bash -n "$f"; done
   release:
+    needs: check-mac
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check the client is plain ASCII
-        run: "! LC_ALL=C grep -n '[^[:print:][:space:]]' client/*.ps1"
+        run: "! LC_ALL=C grep -n '[^[:print:][:space:]]' client/*.ps1 client/*.sh"
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" client/install.ps1 client/debug-kit.ps1 --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" client/install.ps1 client/debug-kit.ps1 client/install.sh client/debug-kit.sh --title "$GITHUB_REF_NAME" --generate-notes
