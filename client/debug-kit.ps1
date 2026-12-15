@@ -5,7 +5,7 @@ param(
     [switch]$NoUpdate
 )
 
-$KitVersion = '1.3.0'
+$KitVersion = '1.3.1'
 $Repo = 'AcartN/android-debug-kit'
 $PortableScrcpyVersion = '3.1'
 $PortableScrcpySha256 = '0c05ea395d95cfe36bee974eeb435a3db87ea5594ff738370d5dc3068a9538ca'
@@ -655,11 +655,17 @@ if (-not $app) {
         Write-Host ' WARNING: if the phone has another version of the app that cannot be'
         Write-Host ' updated, it is uninstalled and its data is erased.'
         Write-Host ''
-        $answer = Read-Host 'Type YES then Enter to continue'
-        if ($answer -ne 'YES') {
-            Write-Host ' Cancelled: nothing was changed.'
-            [void](Read-Host 'Press Enter to close this window')
-            Exit-Kit 0
+        while ($true) {
+            $answer = "$(Read-Host 'Type YES then Enter to install, or NO then Enter to cancel')".Trim()
+            if ($answer -eq 'YES') {
+                break
+            }
+            if ($answer -eq 'NO') {
+                Write-Host ' Cancelled: nothing was changed.'
+                [void](Read-Host 'Press Enter to close this window')
+                Exit-Kit 0
+            }
+            Write-Host ' - Please type the three letters YES (or NO), then press Enter.'
         }
         Install-App $app.path $app.package
         Write-Host ''
